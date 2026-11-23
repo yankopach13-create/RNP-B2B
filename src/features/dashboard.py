@@ -907,7 +907,7 @@ def render_special_retail_dashboard(
                     },
                 )
 
-        _render_master_file_block(
+        master_shown = _render_master_file_block(
             master_df,
             categories_df,
             get_client_block_week_number(
@@ -915,6 +915,12 @@ def render_special_retail_dashboard(
             ),
             excise_level3_keys=excise_level3_keys,
         )
+        if receivables_df is not None and cash_inflow_df is not None:
+            _render_finance_master_block(
+                receivables_df,
+                cash_inflow_df,
+                show_heading=not master_shown,
+            )
 
         st.markdown("---")
         with st.container():
@@ -2804,9 +2810,15 @@ def _build_finance_master_tables(
 def _render_finance_master_block(
     receivables_df: pd.DataFrame,
     cash_inflow_df: pd.DataFrame,
+    *,
+    show_heading: bool = True,
 ) -> None:
-    """Мастер-файл ДЗ и поступлений. Показывается только при обоих файлах."""
-    st.markdown("### Мастер файл")
+    """Мастер-файл ДЗ и поступлений. Показывается только при обоих файлах.
+
+    show_heading=False — таблицы под уже отрисованным заголовком «Мастер файл».
+    """
+    if show_heading:
+        st.markdown("### Мастер файл")
     period_label = _render_finance_period_input()
     dz_table, cash_table = _build_finance_master_tables(
         receivables_df,
