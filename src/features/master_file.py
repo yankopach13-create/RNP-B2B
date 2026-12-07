@@ -112,18 +112,19 @@ def build_master_file_table(
     categories_df: pd.DataFrame,
     week_number: int | None,
     excise_level3_keys: set[str] | None = None,
+    sales_df: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, float, float]:
     """Суммы по конечному клиенту, месяцу, неделе и категории мастер-файла.
 
     Второй и третий элементы — штуки и сумма вычета маржи по жидкостям 25 мл.
 
     Конечный клиент — «Группа контрагентов», если она заполнена, иначе «Клиент».
-    Неделя — номер из поля «Актуальная неделя», в файле её нет.
-    Категория берётся по «Товар ур.3» и «Товар ур.4», без ур.2.
-    Сначала точная пара. Если ур.4 пустой — категория ур.3, когда она одна
-    на все строки этого ур.3. Если ур.4 заполнен, а пары нет — категория
-    строк справочника с тем же ур.3 и пустым ур.4, тоже только если она одна.
-    Несколько разных категорий на одном ключе не выбираются.
+    Месяц и неделя берутся из мастер-файла. Если недели в файле нет,
+    все строки получают номер из поля «Актуальная неделя».
+    «Товар ур.2» в мастере нет: он подставляется из продаж по клиенту,
+    группе контрагентов, ур.3 и ур.4. Категория тогда ищется по трём уровням.
+    Если ур.2 один и категория по нему не нашлась, остаётся поиск по ур.3 и ур.4.
+    Несколько разных ур.2 дают категорию только когда она у всех одна.
     excise_level3_keys: названия ур.3 с верной маржой. None — маржу не менять.
     Иначе для «Жидкость 25 мл, шт.» вне листа «Акцизные» из маржи вычитается
     4,25 за штуку до суммирования, как в файле продаж.
@@ -138,20 +139,19 @@ def build_master_file_table(
             "В мастер-файле нет столбцов: " + ", ".join(missing) + "."
         )
 
-    lookup = _master_category_lookup(categories_df)
     category_column = find_master_category_column(categories_df)
     if category_column is None:
         raise ValueError(
             "В справочнике категорий нет столбца «Мастер файл»."
         )
 
-    level3_values = _column_series(prepared, "Товар ур.3").tolist()
-    level4_values = _column_series(prepared, "Товар ур.4").tolist()
-    categories = [
-        lookup.resolve(level3, level4)
-        for level3, level4 in zip(level3_values, level4_values)
-    ]
-    week_label = "" if week_number is None else str(int(week_number))
+    level2_values, categories = _master_rows_with_sales_level2(
+        prepared,
+        categories_df,
+        sales_df,
+    )
+    prepared = prepared.copy()
+    prepared["Товар ур.2"] = level2_values
     margin = _coerce_numbers(_column_series(prepared, "Маржа"))
     quantity = _coerce_numbers(_column_series(prepared, "Количество"))
     adjusted_qty = 0.0
@@ -170,7 +170,7 @@ def build_master_file_table(
         {
             "Клиент": clients,
             "Месяц": prepared["Месяц"].map(_month_label),
-            "Неделя": week_label,
+            "Неделя": _master_week_labels(prepared, week_number).tolist(),
             "Продажи с НДС": _coerce_numbers(
                 _column_series(prepared, "Продажи с НДС")
             ),
@@ -552,6 +552,216 @@ def _numpy_scalar(value: object) -> int | float | None:
     if isinstance(converted, bool) or not isinstance(converted, (int, float)):
         return None
     return converted
+
+
+def _master_rows_with_sales_level2(
+    prepared: pd.DataFrame,
+    categories_df: pd.DataFrame,
+    sales_df: pd.DataFrame | None,
+) -> tuple[pd.Series, list[str]]:
+    """Ур.2 из продаж и категория «Мастер файл» для каждой строки мастера.
+
+    Ур.2 для маржи заполняется только когда у ключа он один.
+    Категория по нескольким ур.2 ставится, если у всех вариантов она одна.
+    """
+    pair_lookup = _master_category_lookup(categories_df)
+    options = _sales_level2_options(sales_df)
+    keys = _product_join_keys(prepared)
+    level3_values = _column_series(prepared, "Товар ур.3").tolist()
+    level4_values = _column_series(prepared, "Товар ур.4").tolist()
+    level2_for_margin: list[str] = []
+    triple_rows: list[tuple[int, str, object, object]] = []
+    for position, (key, level3, level4) in enumerate(
+        zip(keys, level3_values, level4_values)
+    ):
+        variants = options.get(key, set())
+        if len(variants) == 1:
+            level2_for_margin.append(next(iter(variants)))
+        else:
+            level2_for_margin.append("")
+        for level2 in variants:
+            triple_rows.append((position, level2, level3, level4))
+
+    triple_categories = _categories_by_triple(triple_rows, categories_df)
+    categories: list[str] = []
+    for position, level3, level4 in zip(range(len(keys)), level3_values, level4_values):
+        found = triple_categories.get(position)
+        if found is None:
+            categories.append(pair_lookup.resolve(level3, level4))
+            continue
+        unique = {category for category in found if category}
+        if len(unique) == 1:
+            categories.append(next(iter(unique)))
+            continue
+        if len(unique) > 1:
+            categories.append("")
+            continue
+        categories.append(pair_lookup.resolve(level3, level4))
+    return (
+        pd.Series(level2_for_margin, index=prepared.index, dtype="string"),
+        categories,
+    )
+
+
+def _sales_level2_options(
+    sales_df: pd.DataFrame | None,
+) -> dict[tuple[str, str, str, str], set[str]]:
+    """Ур.2 продаж по клиенту, группе контрагентов, ур.3 и ур.4."""
+    prepared = _prepare_sales_frame(sales_df)
+    if prepared is None:
+        return {}
+    options: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+    level2_values = _column_series(prepared, "Товар ур.2").tolist()
+    for key, level2 in zip(_product_join_keys(prepared), level2_values):
+        if not key[0] and not key[2] and not key[3]:
+            continue
+        options[key].add(_level2_token(level2))
+    return options
+
+
+def _prepare_sales_frame(sales_df: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Продажи с уровнями товара. Без ур.2 присоединять нечего."""
+    if sales_df is None or sales_df.empty:
+        return None
+    prepared = _prepare_master_frame(sales_df)
+    if "Клиент" not in prepared.columns:
+        return None
+    if any(column not in prepared.columns for column in ("Товар ур.2", "Товар ур.3", "Товар ур.4")):
+        return None
+    if "Группа контрагентов" not in prepared.columns:
+        prepared = prepared.copy()
+        prepared["Группа контрагентов"] = ""
+    return prepared
+
+
+def _product_join_keys(df: pd.DataFrame) -> list[tuple[str, str, str, str]]:
+    """Ключ строки, общий для продаж и мастер-файла."""
+    clients = _column_series(df, "Клиент").map(_join_party_text)
+    if "Группа контрагентов" in df.columns:
+        groups = _column_series(df, "Группа контрагентов").map(_join_group_text)
+    else:
+        groups = pd.Series("", index=df.index)
+    level3 = _column_series(df, "Товар ур.3").map(_master_level3_key)
+    level4 = _column_series(df, "Товар ур.4").map(_master_level4_key)
+    return list(zip(clients.tolist(), groups.tolist(), level3.tolist(), level4.tolist()))
+
+
+def _join_party_text(value: object) -> str:
+    """Имя клиента для соединения файлов: без регистра и лишних пробелов."""
+    text = _master_product_text(value).casefold()
+    if text in _LEVEL_KEY_EMPTY:
+        return ""
+    return text
+
+
+def _join_group_text(value: object) -> str:
+    """Группа контрагентов. Прочерк считается пустой группой."""
+    text = _join_party_text(value)
+    if text in {marker.casefold() for marker in _EMPTY_COUNTERPARTY_GROUPS}:
+        return ""
+    return text
+
+
+def _level2_token(value: object) -> str:
+    """Текст ур.2 как в справочнике: крайние пробелы сняты, регистр сохранён."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    return str(value).strip()
+
+
+def _categories_by_triple(
+    rows: list[tuple[int, str, object, object]],
+    categories_df: pd.DataFrame,
+) -> dict[int, list[str]]:
+    """Категория «Мастер файл» по ур.2 + ур.3 + ур.4 для строк мастера."""
+    found: dict[int, list[str]] = defaultdict(list)
+    if not rows:
+        return found
+    lookup = _master_product_category_frame(categories_df)
+    if lookup.empty:
+        return found
+    products = pd.DataFrame(
+        {
+            "Товар ур.2": [level2 for _position, level2, _level3, _level4 in rows],
+            "Товар ур.3": [level3 for _position, _level2, level3, _level4 in rows],
+            "Товар ур.4": [level4 for _position, _level2, _level3, level4 in rows],
+        }
+    )
+    products = _normalise_product_columns(products)
+    merged = merge_product_categories(
+        products,
+        lookup,
+        value_cols=(MASTER_CATEGORY_COLUMN,),
+    )
+    categories = _column_series(merged, MASTER_CATEGORY_COLUMN).map(_category_cell_text)
+    for (position, _level2, _level3, _level4), category in zip(rows, categories.tolist()):
+        found[position].append(category)
+    return found
+
+
+def _master_product_category_frame(categories_df: pd.DataFrame) -> pd.DataFrame:
+    """Строки справочника с непустым «Мастер файл» и нормализованными уровнями товара."""
+    columns = PRODUCT_COLUMNS + [MASTER_CATEGORY_COLUMN]
+    empty = pd.DataFrame(columns=columns)
+    if categories_df is None or categories_df.empty:
+        return empty
+    if find_master_category_column(categories_df) is None:
+        return empty
+    prepared = categories_df.copy()
+    prepared.columns = [str(col).strip() for col in prepared.columns]
+    prepared = _normalise_product_columns(_rename_product_level_columns(prepared))
+    column = find_master_category_column(prepared)
+    if column is None or any(name not in prepared.columns for name in PRODUCT_COLUMNS):
+        return empty
+    cleaned = _column_series(prepared, column).map(_category_cell_text)
+    filled = prepared.loc[cleaned.ne("")].copy()
+    if filled.empty:
+        return empty
+    filled[MASTER_CATEGORY_COLUMN] = cleaned.loc[filled.index].to_numpy()
+    return filled[columns].drop_duplicates(subset=PRODUCT_COLUMNS, keep="first")
+
+
+def _master_week_labels(df: pd.DataFrame, week_number: int | None) -> pd.Series:
+    """Неделя из столбца файла. Пустая ячейка берёт номер из поля ввода."""
+    fallback = "" if week_number is None else str(int(week_number))
+    column = _find_week_column(df)
+    if column is None:
+        return pd.Series(fallback, index=df.index, dtype="string")
+    labels = _column_series(df, column).map(_week_label)
+    if fallback:
+        labels = labels.where(labels.ne(""), fallback)
+    return labels
+
+
+def _find_week_column(df: pd.DataFrame) -> str | None:
+    """Столбец «Неделя» без учёта регистра."""
+    for column in df.columns:
+        if str(column).strip().casefold() == "неделя":
+            return str(column)
+    return None
+
+
+def _week_label(value: object) -> str:
+    """Номер недели из ячейки Excel. Пустая ячейка — пустая строка."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return ""
+    converted = _numpy_scalar(value)
+    if converted is not None:
+        return _week_label(converted)
+    text = str(value).strip()
+    if not text or text.casefold() in {"nan", "none", "<na>", "nat"}:
+        return ""
+    if text.endswith(".0") and text[:-2].isdigit():
+        return text[:-2]
+    return text
 
 
 def map_client_block_categories(

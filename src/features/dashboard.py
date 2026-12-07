@@ -308,6 +308,7 @@ def _render_standalone_report_sections(
     tradition_df: pd.DataFrame,
     master_df: pd.DataFrame | None = None,
     excise_level3_keys: set[str] | None = None,
+    sales_df: pd.DataFrame | None = None,
 ) -> bool:
     """Блоки отчёта, не требующие файла «Продажи». Возвращает True, если что-то отрисовано."""
     rendered = False
@@ -422,6 +423,7 @@ def _render_standalone_report_sections(
         categories_df,
         _master_file_week_number(sales_with_categories_df),
         excise_level3_keys=excise_level3_keys,
+        sales_df=sales_df,
     ):
         rendered = True
 
@@ -740,6 +742,7 @@ def render_special_retail_dashboard(
             tradition_df=tradition_df,
             master_df=master_df,
             excise_level3_keys=excise_level3_keys,
+            sales_df=sales_df if has_sales else None,
         )
         if not rendered:
             st.warning("Нет блоков для расчёта по загруженным файлам.")
@@ -914,6 +917,7 @@ def render_special_retail_dashboard(
                 _client_block_default_week_from_spec(spec_df)
             ),
             excise_level3_keys=excise_level3_keys,
+            sales_df=sales_df if has_sales else None,
         )
         if receivables_df is not None and cash_inflow_df is not None:
             _render_finance_master_block(
@@ -1040,6 +1044,7 @@ def _render_master_file_block(
     categories_df: pd.DataFrame,
     week_number: int | None,
     excise_level3_keys: set[str] | None = None,
+    sales_df: pd.DataFrame | None = None,
 ) -> bool:
     """Таблица мастер-файла. Возвращает True, если блок показан."""
     if master_df is None:
@@ -1054,6 +1059,7 @@ def _render_master_file_block(
             categories_df,
             week_number,
             excise_level3_keys=excise_level3_keys,
+            sales_df=sales_df,
         )
     except (ValueError, TypeError, KeyError) as exc:
         st.error(str(exc))
