@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
+import re
+from collections import defaultdict
 from datetime import datetime
 
 import pandas as pd
 
 from features.data_prep import (
     FALLBACK_SUBCATEGORY,
+    LEVEL4_EMPTY_MARKERS,
     PRODUCT_COLUMNS,
     _build_categories_map,
-    _level4_match_key,
     _normalise_category_name,
     _normalise_product_columns,
     _rename_product_level_columns,
     apply_non_excise_liquid_margin,
     liquid_margin_adjustment,
     merge_product_categories,
-    product_level3_key,
 )
 from features.render import _format_money_compact, _format_quantity_compact
 
@@ -118,8 +119,11 @@ def build_master_file_table(
 
     Конечный клиент — «Группа контрагентов», если она заполнена, иначе «Клиент».
     Неделя — номер из поля «Актуальная неделя», в файле её нет.
-    Категория берётся по «Товар ур.3» и «Товар ур.4». Если у одной пары
-    несколько значений, остаётся первое непустое.
+    Категория берётся по «Товар ур.3» и «Товар ур.4», без ур.2.
+    Сначала точная пара. Если ур.4 пустой — категория ур.3, когда она одна
+    на все строки этого ур.3. Если ур.4 заполнен, а пары нет — категория
+    строк справочника с тем же ур.3 и пустым ур.4, тоже только если она одна.
+    Несколько разных категорий на одном ключе не выбираются.
     excise_level3_keys: названия ур.3 с верной маржой. None — маржу не менять.
     Иначе для «Жидкость 25 мл, шт.» вне листа «Акцизные» из маржи вычитается
     4,25 за штуку до суммирования, как в файле продаж.
@@ -134,7 +138,7 @@ def build_master_file_table(
             "В мастер-файле нет столбцов: " + ", ".join(missing) + "."
         )
 
-    lookup = _master_category_by_level34(categories_df)
+    lookup = _master_category_lookup(categories_df)
     category_column = find_master_category_column(categories_df)
     if category_column is None:
         raise ValueError(
@@ -144,7 +148,7 @@ def build_master_file_table(
     level3_values = _column_series(prepared, "Товар ур.3").tolist()
     level4_values = _column_series(prepared, "Товар ур.4").tolist()
     categories = [
-        lookup.get(key, "") if (key := _product_pair_key(level3, level4)) else ""
+        lookup.resolve(level3, level4)
         for level3, level4 in zip(level3_values, level4_values)
     ]
     week_label = "" if week_number is None else str(int(week_number))
@@ -388,23 +392,55 @@ def _resolved_client_name(df: pd.DataFrame) -> pd.Series:
     return groups.where(use_group, clients)
 
 
-def _product_pair_key(level3: object, level4: object) -> tuple[str, str] | None:
-    """Ключ «Товар ур.3» + «Товар ур.4». Пустая пара не участвует в поиске."""
-    level3_key = product_level3_key(level3)
-    if level3_key in {"__none__", "nan", "none"}:
-        level3_key = ""
-    level4_key = _level4_match_key(level4)
-    if not level3_key and not level4_key:
-        return None
-    return level3_key, level4_key
+_LEVEL_KEY_EMPTY = frozenset({"", "__none__", "nan", "none", "<na>", "nat"})
+_INTEGER_TEXT = re.compile(r"[+-]?\d+[.,]0+")
 
 
-def _master_category_by_level34(
-    categories_df: pd.DataFrame,
-) -> dict[tuple[str, str], str]:
-    """Первая непустая категория «Мастер файл» для пары «Товар ур.3» и «Товар ур.4»."""
+class _MasterCategoryLookup:
+    """Категория «Мастер файл» по ур.3 и ур.4. Ур.2 в файле нет и не используется.
+
+    Точная пара с несколькими разными категориями и запасной ключ с разными
+    категориями не заполняются: без однозначного значения строка остаётся пустой.
+    """
+
+    def __init__(
+        self,
+        by_pair: dict[tuple[str, str], str],
+        ambiguous_pairs: set[tuple[str, str]],
+        by_level3: dict[str, str],
+        by_level3_blank_level4: dict[str, str],
+    ) -> None:
+        self._by_pair = by_pair
+        self._ambiguous_pairs = ambiguous_pairs
+        self._by_level3 = by_level3
+        self._by_level3_blank_level4 = by_level3_blank_level4
+
+    def resolve(self, level3: object, level4: object) -> str:
+        """Категория строки мастер-файла. Пустая строка — совпадения нет или оно спорное."""
+        level3_key = _master_level3_key(level3)
+        level4_key = _master_level4_key(level4)
+        if not level3_key and not level4_key:
+            return ""
+        pair = (level3_key, level4_key)
+        if pair in self._ambiguous_pairs:
+            return ""
+        exact = self._by_pair.get(pair)
+        if exact is not None:
+            return exact
+        if not level4_key:
+            return self._by_level3.get(level3_key, "")
+        return self._by_level3_blank_level4.get(level3_key, "")
+
+
+def _master_category_lookup(categories_df: pd.DataFrame) -> _MasterCategoryLookup:
+    """Словарь категорий «Мастер файл» без учёта ур.2.
+
+    Одна и та же пара ур.3 + ур.4 с одинаковой категорией на разных ур.2
+    считается одним значением. Разные категории на одном ключе не выбираются.
+    """
+    empty = _MasterCategoryLookup({}, set(), {}, {})
     if categories_df is None or categories_df.empty:
-        return {}
+        return empty
     prepared = categories_df.copy()
     prepared.columns = [str(col).strip() for col in prepared.columns]
     prepared = _rename_product_level_columns(prepared)
@@ -414,20 +450,108 @@ def _master_category_by_level34(
         or "Товар ур.3" not in prepared.columns
         or "Товар ур.4" not in prepared.columns
     ):
-        return {}
-    lookup: dict[tuple[str, str], str] = {}
+        return empty
+
+    pair_categories: dict[tuple[str, str], set[str]] = defaultdict(set)
+    level3_categories: dict[str, set[str]] = defaultdict(set)
+    blank_level4_categories: dict[str, set[str]] = defaultdict(set)
     level3_values = _column_series(prepared, "Товар ур.3").tolist()
     level4_values = _column_series(prepared, "Товар ур.4").tolist()
     category_values = _column_series(prepared, column).tolist()
     for level3, level4, raw_category in zip(level3_values, level4_values, category_values):
-        key = _product_pair_key(level3, level4)
-        if key is None or key in lookup:
-            continue
         category = _category_cell_text(raw_category)
-        if not category:
+        level3_key = _master_level3_key(level3)
+        level4_key = _master_level4_key(level4)
+        if not category or (not level3_key and not level4_key):
             continue
-        lookup[key] = category
-    return lookup
+        pair_categories[(level3_key, level4_key)].add(category)
+        if level3_key:
+            level3_categories[level3_key].add(category)
+            if not level4_key:
+                blank_level4_categories[level3_key].add(category)
+
+    by_pair = {
+        pair: next(iter(categories))
+        for pair, categories in pair_categories.items()
+        if len(categories) == 1
+    }
+    ambiguous_pairs = {
+        pair for pair, categories in pair_categories.items() if len(categories) > 1
+    }
+    by_level3 = {
+        level3: next(iter(categories))
+        for level3, categories in level3_categories.items()
+        if len(categories) == 1
+    }
+    by_level3_blank_level4 = {
+        level3: next(iter(categories))
+        for level3, categories in blank_level4_categories.items()
+        if len(categories) == 1
+    }
+    return _MasterCategoryLookup(
+        by_pair,
+        ambiguous_pairs,
+        by_level3,
+        by_level3_blank_level4,
+    )
+
+
+def _master_level3_key(value: object) -> str:
+    """Ключ ур.3: без регистра и лишних пробелов, число Excel без хвоста .0."""
+    text = _master_product_text(value).casefold()
+    if text in _LEVEL_KEY_EMPTY:
+        return ""
+    return text
+
+
+def _master_level4_key(value: object) -> str:
+    """Ключ ур.4. Прочерки и пустые значения не отличаются друг от друга."""
+    text = _master_product_text(value).casefold()
+    if text in _LEVEL_KEY_EMPTY:
+        return ""
+    if text in {marker.casefold() for marker in LEVEL4_EMPTY_MARKERS}:
+        return ""
+    return text
+
+
+def _master_product_text(value: object) -> str:
+    """Текст товарного уровня для сравнения справочника и мастер-файла."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return format(value, "f").rstrip("0").rstrip(".")
+    converted = _numpy_scalar(value)
+    if converted is not None:
+        return _master_product_text(converted)
+    text = " ".join(str(value).replace("\u00a0", " ").split())
+    numeric = text.replace(" ", "")
+    matched = _INTEGER_TEXT.fullmatch(numeric)
+    if matched is None:
+        return text
+    digits = matched.group(0)
+    separator = "," if "," in digits else "."
+    head, _tail = digits.split(separator, 1)
+    return head[1:] if head.startswith("+") else head
+
+
+def _numpy_scalar(value: object) -> int | float | None:
+    """Число numpy в обычный int или float. Прочий объект не меняется."""
+    item = getattr(value, "item", None)
+    if not callable(item) or isinstance(value, str):
+        return None
+    try:
+        converted = item()
+    except (TypeError, ValueError):
+        return None
+    if isinstance(converted, bool) or not isinstance(converted, (int, float)):
+        return None
+    return converted
 
 
 def map_client_block_categories(
